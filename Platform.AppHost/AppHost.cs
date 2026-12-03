@@ -21,4 +21,13 @@ builder.AddProject<Projects.Catalog_Api>("catalog-api")
     .WithReference(catalogDb)
     .WaitFor(catalogDb);
 
+// Відгуки (MongoDB): індекси й сідінг створює сам сервіс (MongoInitializer).
+var reviewsDb = builder.AddMongoDB("mongo")
+    .WithDataVolume()
+    .AddDatabase("ReviewsDb");
+
+builder.AddProject<Projects.Reviews_WebApi>("reviews-api")
+    .WithReference(reviewsDb)
+    .WaitFor(reviewsDb);
+
 builder.Build().Run();
