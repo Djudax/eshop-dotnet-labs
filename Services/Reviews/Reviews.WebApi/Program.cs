@@ -1,4 +1,9 @@
+using Microsoft.Extensions.Diagnostics.HealthChecks;
+using MongoDB.Driver;
 using Reviews.Application;
+using Reviews.Infrastructure.Persistence;
+using Reviews.WebApi.HealthChecks;
+using Reviews.WebApi.Metrics;
 using Reviews.Infrastructure;
 using Reviews.WebApi;
 
@@ -17,6 +22,21 @@ builder.Services
     .AddInfrastructure(builder.Configuration, connectionString)
     .AddWebApi();
 builder.Services.AddPlatformGrpc(builder.Environment.IsDevelopment());   // gRPC для Aggregator
+builder.Services.AddGrpcHealthChecks();                                  // стандартний gRPC Health Checking Protocol
+
+// Бізнес-метрики (Лаб. 07): Meter "Reviews.WebApi" через IMeterFactory; Singleton.
+builder.Services.AddSingleton<ReviewMetrics>();
+
+// Health checks (Лаб. 07): MongoDB ping через зареєстрований IMongoClient (той самий Singleton, що в MongoDbContext).
+builder.Services.AddSingleton<IMongoClient>(sp => sp.GetRequiredService<MongoDbContext>().Client);
+builder.Services.AddHealthChecks()
+    .AddMongoDb(
+        sp => sp.GetRequiredService<IMongoClient>(),
+        name: "reviews-db",
+        failureStatus: HealthStatus.Unhealthy,
+        tags: ["database", "mongodb", "ready"],
+        timeout: TimeSpan.FromSeconds(5))
+    .AddCheck<ReviewsStartupHealthCheck>("reviews-startup", tags: ["startup"]);
 
 var app = builder.Build();
 
@@ -33,6 +53,7 @@ if (app.Environment.IsDevelopment())
 
 app.MapControllers();
 app.MapGrpcService<Reviews.WebApi.Grpc.ReviewsGrpcService>();
+app.MapGrpcHealthChecksService();     // grpc.health.v1.Health/Check — для health check в Aggregator
 app.Run();
 
 public partial class Program;

@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Text.Json;
+using Catalog.Api.Metrics;
 using Catalog.Bll.Dto;
 using Catalog.Bll.Services;
 using FluentValidation;
@@ -10,7 +12,7 @@ namespace Catalog.Api.Controllers;
 [ApiController]
 [Route("api/products")]
 [Produces("application/json")]
-public class ProductsController(IProductService service) : ControllerBase
+public class ProductsController(IProductService service, CatalogMetrics metrics) : ControllerBase
 {
     /// <summary>Каталог з пагінацією/фільтрацією/сортуванням (виконуються в SQL). Метадані — у тілі та в X-Pagination.</summary>
     [HttpGet]
@@ -55,7 +57,8 @@ public class ProductsController(IProductService service) : ControllerBase
         var validation = await validator.ValidateAsync(input, ct);
         if (!validation.IsValid) return ToValidationProblem(validation);
 
-        var created = await service.CreateAsync(input, ct);
+        var created = await MeasureAsync("create", () => service.CreateAsync(input, ct));
+        metrics.ProductCreated();                                   // лічильник — одразу після успішної операції
         return CreatedAtAction(nameof(GetById), new { id = created.Id }, created);
     }
 
@@ -66,7 +69,8 @@ public class ProductsController(IProductService service) : ControllerBase
     {
         var validation = await validator.ValidateAsync(input, ct);
         if (!validation.IsValid) return ToValidationProblem(validation);
-        await service.UpdateAsync(id, input, ct);
+        await MeasureAsync("update", async () => { await service.UpdateAsync(id, input, ct); return true; });
+        metrics.ProductUpdated("update");
         return NoContent();
     }
 
@@ -75,26 +79,54 @@ public class ProductsController(IProductService service) : ControllerBase
     {
         var validation = await validator.ValidateAsync(input, ct);
         if (!validation.IsValid) return ToValidationProblem(validation);
-        return Ok(await service.ChangePriceAsync(id, input.Price, ct));
+        var product = await MeasureAsync("change_price", () => service.ChangePriceAsync(id, input.Price, ct));
+        metrics.ProductUpdated("change_price");
+        return Ok(product);
     }
 
     /// <summary>Списання залишку; недостатньо товару → 409 (DomainException).</summary>
     [HttpPost("{id:int}/stock/remove")]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status409Conflict)]
     public async Task<ActionResult<ProductDto>> RemoveStock(int id, StockChangeDto input, CancellationToken ct)
-        => Ok(await service.RemoveStockAsync(id, input.Quantity, ct));
+    {
+        var product = await MeasureAsync("remove_stock", () => service.RemoveStockAsync(id, input.Quantity, ct));
+        metrics.ProductUpdated("remove_stock");
+        return Ok(product);
+    }
 
     [HttpPost("{id:int}/stock/add")]
     public async Task<ActionResult<ProductDto>> AddStock(int id, StockChangeDto input, CancellationToken ct)
-        => Ok(await service.AddStockAsync(id, input.Quantity, ct));
+    {
+        var product = await MeasureAsync("add_stock", () => service.AddStockAsync(id, input.Quantity, ct));
+        metrics.ProductUpdated("add_stock");
+        return Ok(product);
+    }
 
     [HttpDelete("{id:int}")]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
     public async Task<IActionResult> Delete(int id, CancellationToken ct)
     {
-        await service.DeleteAsync(id, ct);
+        await MeasureAsync("delete", async () => { await service.DeleteAsync(id, ct); return true; });
+        metrics.ProductUpdated("delete");
         return NoContent();
+    }
+
+    /// <summary>Stopwatch: тривалість записується і для успішних, і для невдалих операцій (status = failure).</summary>
+    private async Task<T> MeasureAsync<T>(string operation, Func<Task<T>> action)
+    {
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            var result = await action();
+            metrics.RecordDuration(operation, success: true, sw.Elapsed.TotalMilliseconds);
+            return result;
+        }
+        catch
+        {
+            metrics.RecordDuration(operation, success: false, sw.Elapsed.TotalMilliseconds);
+            throw;
+        }
     }
 
     private ActionResult ToValidationProblem(ValidationResult result)

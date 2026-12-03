@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Http.Resilience;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.Extensions.DependencyInjection;
@@ -36,9 +37,18 @@ public static class Extensions
         builder.Services.AddHttpContextAccessor();
         builder.Services.AddTransient<CorrelationIdDelegatingHandler>();
         builder.Services.AddTransient<CorrelationIdClientInterceptor>();
+        // Standard Resilience Handler (Polly через Microsoft.Extensions.Http.Resilience) — ОДИН раз для ВСІХ HttpClient
+        // і gRPC-клієнтів (вони створюються тією ж фабрикою). Стратегії: rate limiter → total timeout → retry →
+        // circuit breaker → attempt timeout. Клієнт з особливими вимогами спершу викликає RemoveAllResilienceHandlers(),
+        // а потім додає власний обробник (див. Platform.Aggregator/Program.cs) — обробники не нашаровуються.
         builder.Services.ConfigureHttpClientDefaults(http =>
         {
-            http.AddStandardResilienceHandler();                        // retry + circuit breaker + timeout
+            http.AddStandardResilienceHandler(o =>
+            {
+                o.Retry.UseJitter = true;                               // без thundering herd
+                o.Retry.BackoffType = Polly.DelayBackoffType.Exponential;
+                o.Retry.DisableForUnsafeHttpMethods();                  // POST/PUT/PATCH/DELETE за замовчуванням не повторюємо
+            });
             http.AddServiceDiscovery();                                 // https+http://catalog-api → реальна адреса
             http.AddHttpMessageHandler<CorrelationIdDelegatingHandler>();   // X-Correlation-ID у вихідні запити
         });
@@ -89,7 +99,12 @@ public static class Extensions
                 .AddHttpClientInstrumentation()
                 .AddRuntimeInstrumentation()
                 .AddMeter("Orders.*", "Catalog.*", "Reviews.*", "Platform.*")
-                .AddMeter("Platform.Cache"))                            // cache.hits / cache.misses (L1/L2)
+                .AddMeter("Platform.Cache")                             // cache.hits / cache.misses (L1/L2)
+                // Бізнес-метрики сервісів (Лаб. 07): класи <Сервіс>.Api/Metrics/*Metrics.cs, Meter = назва сервісу.
+                .AddMeter("Orders.Api", "Catalog.Api", "Reviews.WebApi", "Platform.Aggregator")
+                // Polly: resilience.polly.strategy.events (event.name = OnRetry / OnCircuitOpened / OnTimeout …),
+                // resilience.polly.strategy.attempt.duration, resilience.polly.pipeline.duration.
+                .AddMeter("Polly"))
             .WithTracing(tracing => tracing
                 .AddSource(builder.Environment.ApplicationName)
                 .AddSource(ActivitySources)
@@ -109,9 +124,15 @@ public static class Extensions
 
     public static TBuilder AddDefaultHealthChecks<TBuilder>(this TBuilder builder) where TBuilder : IHostApplicationBuilder
     {
-        builder.Services.AddHealthChecks().AddCheck("self", () => HealthCheckResult.Healthy(), ["live"]);
+        // Liveness: лише сам процес, без зовнішніх залежностей (< 100 мс). Залежності (БД, Redis, gRPC) кожен сервіс
+        // реєструє у своєму Program.cs з тегом "ready"; повільний старт — тег "startup".
+        builder.Services.AddHealthChecks().AddCheck("self", () => HealthCheckResult.Healthy(), [LiveTag]);
         return builder;
     }
+
+    public const string LiveTag = "live";
+    public const string ReadyTag = "ready";
+    public const string StartupTag = "startup";
 
     /// <summary>Логування запитів і health-ендпоінти. CorrelationIdMiddleware підключається явно в Program.cs ПЕРЕД цим викликом.</summary>
     public static WebApplication MapDefaultEndpoints(this WebApplication app)
@@ -123,8 +144,29 @@ public static class Extensions
             diag.Set("UserId", http.User.Identity?.Name ?? "anonymous");
         });
 
-        app.MapHealthChecks(HealthEndpointPath);
-        app.MapHealthChecks(AlivenessEndpointPath, new HealthCheckOptions { Predicate = r => r.Tags.Contains("live") });
+        // Health endpoints публікуються в УСІХ середовищах (їх використовують AppHost WithHttpHealthCheck і Kubernetes у Лаб. 10).
+        // /health — усі перевірки; /alive — сумісність із шаблоном Aspire.
+        app.MapHealthChecks(HealthEndpointPath, new HealthCheckOptions { ResponseWriter = HealthCheckResponseWriter.WriteJsonResponse });
+        app.MapHealthChecks(AlivenessEndpointPath, new HealthCheckOptions { Predicate = r => r.Tags.Contains(LiveTag) });
+
+        // Liveness: процес живий (збій → оркестратор перезапускає контейнер). Зовнішні залежності НЕ перевіряються.
+        app.MapHealthChecks("/health/live", new HealthCheckOptions
+        {
+            Predicate = check => check.Tags.Contains(LiveTag)
+        });
+        // Readiness: усі залежності з тегом "ready" (збій → виключення з балансування); JSON-деталі кожної перевірки.
+        // Degraded (Redis) → 200 зі status "Degraded", Unhealthy (SQL/Mongo) → 503.
+        app.MapHealthChecks("/health/ready", new HealthCheckOptions
+        {
+            Predicate = check => check.Tags.Contains(ReadyTag),
+            ResponseWriter = HealthCheckResponseWriter.WriteJsonResponse
+        });
+        // Startup: для повільного старту (міграції БД, прогрівання кешу).
+        app.MapHealthChecks("/health/startup", new HealthCheckOptions
+        {
+            Predicate = check => check.Tags.Contains(StartupTag) || check.Tags.Contains(LiveTag),
+            ResponseWriter = HealthCheckResponseWriter.WriteJsonResponse
+        });
         return app;
     }
 }

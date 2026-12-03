@@ -13,7 +13,7 @@ public record AddCommentRequest(string UserId, string DisplayName, string Text);
 [ApiController]
 [Route("api/reviews")]
 [Produces("application/json")]
-public class ReviewsController(ISender sender) : ControllerBase
+public class ReviewsController(ISender sender, Reviews.WebApi.Metrics.ReviewMetrics metrics) : ControllerBase
 {
     [HttpGet]
     [ProducesResponseType<PagedResult<ReviewDto>>(200)]
@@ -33,8 +33,24 @@ public class ReviewsController(ISender sender) : ControllerBase
     [ProducesResponseType<ProblemDetails>(409)]
     public async Task<ActionResult<ReviewDto>> Create(CreateReviewCommand command, CancellationToken ct)
     {
-        var created = await sender.Send(command, ct);
-        return CreatedAtAction(nameof(GetById), new { id = created.Id }, created);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        metrics.OperationStarted();
+        try
+        {
+            var created = await sender.Send(command, ct);
+            metrics.RecordDuration("create", success: true, sw.Elapsed.TotalMilliseconds);
+            metrics.ReviewCreated(created.Rating);
+            return CreatedAtAction(nameof(GetById), new { id = created.Id }, created);
+        }
+        catch
+        {
+            metrics.RecordDuration("create", success: false, sw.Elapsed.TotalMilliseconds);
+            throw;
+        }
+        finally
+        {
+            metrics.OperationFinished();
+        }
     }
 
     [HttpPut("{id}")]

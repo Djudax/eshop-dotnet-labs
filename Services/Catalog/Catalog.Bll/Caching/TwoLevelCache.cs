@@ -1,3 +1,4 @@
+using StackExchange.Redis;
 using System.Diagnostics.Metrics;
 using System.Text.Json;
 using Microsoft.Extensions.Caching.Distributed;
@@ -128,13 +129,22 @@ public sealed class TwoLevelCache(IMemoryCache l1, IDistributedCache l2, CacheMe
             Priority = CacheItemPriority.Normal
         });
 
-    /// <summary>Недоступність Redis не ламає запит: працюємо з L1 і БД.</summary>
+    /// <summary>
+    /// Graceful degradation (Лаб. 07): Redis — необов'язкова залежність. Збій кешу логується (Warning),
+    /// але НЕ провалює запит: GetOrCreateAsync отримує null і читає з бази даних (factory), запис у кеш пропускається.
+    /// Перепідключенням ConnectionMultiplexer керує Aspire-інтеграція Redis.
+    /// </summary>
     private async Task<byte[]?> TryL2Async(Func<Task<byte[]?>> action, string key)
     {
         try { return await action(); }
+        catch (Exception ex) when (ex is RedisConnectionException or RedisTimeoutException)
+        {
+            logger.LogWarning(ex, "Redis unavailable, falling back to database for {CacheKey}", key);
+            return null;
+        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            logger.LogWarning("L2 cache (Redis) unavailable for {CacheKey}: {Error}", key, ex.Message);
+            logger.LogWarning(ex, "L2 cache (Redis) error for {CacheKey}, falling back to database", key);
             return null;
         }
     }

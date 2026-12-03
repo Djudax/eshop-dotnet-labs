@@ -25,24 +25,28 @@ var redis = builder.AddRedis("redis")
 // ---------- Мікросервіси ----------
 var ordersApi = builder.AddProject<Projects.Orders_Api>("orders-api")
     .WithReference(ordersDb)
-    .WaitFor(ordersDb);
+    .WaitFor(ordersDb)
+    .WithHttpHealthCheck("/health/ready");      // Dashboard: Healthy / Degraded / Unhealthy; WaitFor чекає Healthy
 
 var catalogApi = builder.AddProject<Projects.Catalog_Api>("catalog-api")
     .WithReference(catalogDb)
     .WaitFor(catalogDb)
     .WithReference(redis)
-    .WaitFor(redis);                       // міграції та сідінг застосовує сам сервіс
+    .WaitFor(redis)                        // міграції та сідінг застосовує сам сервіс
+    .WithHttpHealthCheck("/health/ready");
 
 var reviewsApi = builder.AddProject<Projects.Reviews_WebApi>("reviews-api")
     .WithReference(reviewsDb)
-    .WaitFor(reviewsDb);                       // індекси та сідінг — MongoInitializer
+    .WaitFor(reviewsDb)                        // індекси та сідінг — MongoInitializer
+    .WithHttpHealthCheck("/health/ready");
 
 // ---------- Aggregator: typed HttpClients через service discovery (логічні імена ресурсів) ----------
 var aggregator = builder.AddProject<Projects.Platform_Aggregator>("aggregator")
     .WithReference(redis).WaitFor(redis)
     .WithReference(ordersApi).WaitFor(ordersApi)
     .WithReference(catalogApi).WaitFor(catalogApi)
-    .WithReference(reviewsApi).WaitFor(reviewsApi);
+    .WithReference(reviewsApi).WaitFor(reviewsApi)     // WaitFor тепер чекає Healthy (WithHttpHealthCheck), а не лише запуск
+    .WithHttpHealthCheck("/health/ready");
 
 // ---------- API Gateway (YARP): єдина точка входу на фіксованому порту http://localhost:5000 ----------
 builder.AddProject<Projects.Platform_ApiGateway>("api-gateway")
@@ -51,6 +55,7 @@ builder.AddProject<Projects.Platform_ApiGateway>("api-gateway")
     .WithReference(catalogApi).WaitFor(catalogApi)
     .WithReference(reviewsApi).WaitFor(reviewsApi)
     .WithReference(aggregator).WaitFor(aggregator)
+    .WithHttpHealthCheck("/health")
     .WithExternalHttpEndpoints();
 
 builder.Build().Run();
