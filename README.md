@@ -242,3 +242,28 @@ dotnet run --project Catalog.Api          # http://localhost:5102/swagger
 API: `GET /api/reviews?productId=&authorUserId=&minRating=&search=&sortBy=createdAt|rating&sortDir=&page=&pageSize=`,
 `GET /api/reviews/{id}`, `POST /api/reviews` (201), `PUT /api/reviews/{id}` (з `expectedVersion`, 409 при конфлікті),
 `POST /api/reviews/{id}/comments`, `DELETE /api/reviews/{id}` (204).
+
+## Лаб. 05 — платформа на .NET Aspire (YARP Gateway, Aggregator, OpenTelemetry)
+
+| Проєкт | Роль |
+|---|---|
+| `Platform.AppHost` | оркестрація: SQL Server (`OrdersDb`, `CatalogDb`) і MongoDB (`ReviewsDb`) у контейнерах з томами; порядок БД → сервіси → Aggregator → Gateway (`WithReference` + `WaitFor`) |
+| `Platform.ServiceDefaults` | `AddServiceDefaults()` / `MapDefaultEndpoints()`: Serilog (ServiceName, Environment, MachineName, ThreadId, CompactJson, `writeToProviders`), OpenTelemetry (ASP.NET Core, HttpClient, SqlClient, EF Core, MongoDB, власні `ActivitySource`, OTLP), CorrelationId (middleware + `DelegatingHandler`), service discovery, resilience, `/health`, `/alive` |
+| `Platform.ApiGateway` | YARP: маршрути `/api/{domain}/**` на кластери `http://orders-api`, `http://catalog-api`, `http://reviews-api`, `/api/order-cards/**` → `http://aggregator` (Order = 1); логування маршрутизації; фіксований порт **5000** |
+| `Platform.Aggregator` | typed HttpClients (`https+http://<сервіс>`), `GET /api/order-cards/{orderId}` — паралельні виклики (`Task.WhenAll`), часткові відмови → `warnings` замість 500 |
+
+### Запуск
+```bash
+dotnet user-secrets set "Parameters:sql-password" "Your_strong_Pass1" --project Platform.AppHost
+dotnet run --project Platform.AppHost          # Dashboard: посилання в консолі (трейси, логи, метрики)
+```
+Gateway: `http://localhost:5000`. Приклади:
+```bash
+curl http://localhost:5000/api/orders/1                       # → orders-api
+curl "http://localhost:5000/api/products?page=1&pageSize=5"   # → catalog-api
+curl "http://localhost:5000/api/reviews?productId=1"          # → reviews-api
+curl -H "X-Correlation-ID: demo-123" http://localhost:5000/api/order-cards/1   # → aggregator (картка замовлення)
+```
+Відповідь агрегатора: замовлення + для кожної позиції `catalog` (актуальна ціна, наявність, фото) і `rating`
+(середня оцінка, останні відгуки). Якщо Каталог чи Відгуки недоступні — поле опускається, а в `warnings` з'являється причина
+(`isPartial: true`). Той самий `X-Correlation-ID` видно в логах Gateway, Aggregator і всіх сервісів та в одному трейсі.

@@ -1,33 +1,32 @@
 using Orders.Api.Infrastructure;
 using Orders.Bll;
-using Serilog;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Рядок підключення з appsettings.json; перевизначається змінною оточення
-// ConnectionStrings__OrdersDb (так його й передає Aspire AppHost).
+// Інтеграція в платформу (Лаб. 05): Serilog, OpenTelemetry, CorrelationId, health checks — з ServiceDefaults.
+builder.AddServiceDefaults();
+
+// Рядок підключення з appsettings.json; Aspire перевизначає його змінною ConnectionStrings__OrdersDb.
 var connectionString = builder.Configuration.GetConnectionString("OrdersDb")
     ?? throw new InvalidOperationException("Connection string 'OrdersDb' is missing");
-
-builder.Host.UseSerilog((ctx, cfg) => cfg
-    .ReadFrom.Configuration(ctx.Configuration)
-    .Enrich.FromLogContext()
-    .WriteTo.Console());
 
 builder.Services.AddOrdersBll(connectionString, builder.Configuration["AutoMapper:LicenseKey"]);   // UoW (Scoped) + сервіси + AutoMapper
 
 builder.Services.AddControllers();
 builder.Services.AddProblemDetails(o => o.CustomizeProblemDetails = ctx =>
-    ctx.ProblemDetails.Extensions["traceId"] = ctx.HttpContext.TraceIdentifier);
+{
+    ctx.ProblemDetails.Extensions["traceId"] = ctx.HttpContext.TraceIdentifier;
+    ctx.ProblemDetails.Extensions["correlationId"] = ctx.HttpContext.Items[CorrelationIdMiddleware.ItemKey];
+});
 builder.Services.AddExceptionHandler<DomainExceptionHandler>();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
 var app = builder.Build();
 
+app.MapDefaultEndpoints();            // CorrelationId + request logging + /health, /alive
 app.UseExceptionHandler();
 app.UseStatusCodePages();
-app.UseSerilogRequestLogging();
 
 if (app.Environment.IsDevelopment())
 {

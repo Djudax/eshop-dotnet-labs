@@ -1,15 +1,11 @@
 using Reviews.Application;
 using Reviews.Infrastructure;
 using Reviews.WebApi;
-using Reviews.WebApi.Infrastructure;
-using Serilog;
 
 var builder = WebApplication.CreateBuilder(args);
 
-builder.Host.UseSerilog((ctx, cfg) => cfg
-    .ReadFrom.Configuration(ctx.Configuration)
-    .Enrich.FromLogContext()
-    .Enrich.WithProperty("Service", "reviews-api"));
+// Інтеграція в платформу (Лаб. 05): Serilog, OpenTelemetry (вкл. MongoDB), CorrelationId, health checks.
+builder.AddServiceDefaults();
 
 // DI-метод на кожен шар: Application → Infrastructure → WebApi
 builder.Services
@@ -19,9 +15,9 @@ builder.Services
 
 var app = builder.Build();
 
+app.MapDefaultEndpoints();
 app.UseExceptionHandler();
 app.UseStatusCodePages();
-app.UseSerilogRequestLogging();
 
 if (app.Environment.IsDevelopment())
 {
