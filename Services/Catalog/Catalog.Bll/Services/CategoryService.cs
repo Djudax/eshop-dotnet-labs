@@ -14,10 +14,12 @@ public interface ICategoryService
     Task<IReadOnlyList<CategoryStatsDto>> GetStatsAsync(CancellationToken ct = default);
 }
 
-public sealed class CategoryService(IUnitOfWork uow, IMapper mapper) : ICategoryService
+public sealed class CategoryService(IUnitOfWork uow, IMapper mapper, Caching.ITwoLevelCache cache) : ICategoryService
 {
+    /// <summary>Довідник категорій змінюється рідко → cache-aside з довшим TTL (ключ catalog:categories:all).</summary>
     public async Task<IReadOnlyList<CategoryDto>> GetAllAsync(CancellationToken ct = default)
-        => mapper.Map<List<CategoryDto>>(await uow.Categories.GetAllAsync(ct));
+        => await cache.GetOrCreateAsync(Caching.CacheKeys.Categories, Caching.CacheKeys.Reference,
+            async token => mapper.Map<List<CategoryDto>>(await uow.Categories.GetAllAsync(token)), ct);
 
     public async Task<CategoryWithProductsDto> GetWithProductsAsync(int id, CancellationToken ct = default)
     {

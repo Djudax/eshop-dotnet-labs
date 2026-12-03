@@ -1,0 +1,38 @@
+syntax = "proto3";
+
+package catalog.v1;
+
+option csharp_namespace = "Catalog.Grpc";
+
+import "google/protobuf/wrappers.proto";
+
+// Внутрішній контракт Каталогу для міжсервісних викликів (Aggregator). REST лишається для зовнішніх клієнтів.
+service CatalogGrpc {
+  rpc GetProduct (GetProductRequest) returns (ProductReply);
+  rpc GetProductsByIds (GetProductsByIdsRequest) returns (ProductsReply);
+}
+
+message GetProductRequest {
+  int32 id = 1;
+}
+
+message GetProductsByIdsRequest {
+  repeated int32 ids = 1;
+}
+
+message ProductReply {
+  int32 id = 1;
+  string name = 2;
+  string sku = 3;
+  // decimal передаємо рядком (invariant culture), щоб не втратити точність грошей
+  string price = 4;
+  int32 available_stock = 5;
+  google.protobuf.StringValue brand_name = 6;
+  google.protobuf.StringValue description = 7;
+  repeated string images = 8;
+}
+
+message ProductsReply {
+  repeated ProductReply products = 1;
+  repeated int32 not_found_ids = 2;
+}

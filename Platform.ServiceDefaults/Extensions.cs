@@ -35,6 +35,7 @@ public static class Extensions
         builder.Services.AddServiceDiscovery();
         builder.Services.AddHttpContextAccessor();
         builder.Services.AddTransient<CorrelationIdDelegatingHandler>();
+        builder.Services.AddTransient<CorrelationIdClientInterceptor>();
         builder.Services.ConfigureHttpClientDefaults(http =>
         {
             http.AddStandardResilienceHandler();                        // retry + circuit breaker + timeout
@@ -87,7 +88,8 @@ public static class Extensions
                 .AddAspNetCoreInstrumentation()
                 .AddHttpClientInstrumentation()
                 .AddRuntimeInstrumentation()
-                .AddMeter("Orders.*", "Catalog.*", "Reviews.*", "Platform.*"))
+                .AddMeter("Orders.*", "Catalog.*", "Reviews.*", "Platform.*")
+                .AddMeter("Platform.Cache"))                            // cache.hits / cache.misses (L1/L2)
             .WithTracing(tracing => tracing
                 .AddSource(builder.Environment.ApplicationName)
                 .AddSource(ActivitySources)
@@ -111,10 +113,9 @@ public static class Extensions
         return builder;
     }
 
-    /// <summary>CorrelationId middleware, логування запитів і health-ендпоінти.</summary>
+    /// <summary>Логування запитів і health-ендпоінти. CorrelationIdMiddleware підключається явно в Program.cs ПЕРЕД цим викликом.</summary>
     public static WebApplication MapDefaultEndpoints(this WebApplication app)
     {
-        app.UseMiddleware<CorrelationIdMiddleware>();
         app.UseSerilogRequestLogging(o => o.EnrichDiagnosticContext = (diag, http) =>
         {
             diag.Set("RequestPath", http.Request.Path.Value);

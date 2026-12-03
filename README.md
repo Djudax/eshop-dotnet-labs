@@ -267,3 +267,29 @@ curl -H "X-Correlation-ID: demo-123" http://localhost:5000/api/order-cards/1   #
 Відповідь агрегатора: замовлення + для кожної позиції `catalog` (актуальна ціна, наявність, фото) і `rating`
 (середня оцінка, останні відгуки). Якщо Каталог чи Відгуки недоступні — поле опускається, а в `warnings` з'являється причина
 (`isPartial: true`). Той самий `X-Correlation-ID` видно в логах Gateway, Aggregator і всіх сервісів та в одному трейсі.
+
+## Лаб. 06 — gRPC і дворівневе кешування (Memory + Redis)
+
+| Що | Де |
+|---|---|
+| Redis у AppHost: `AddRedis("redis").WithDataVolume()`; `WithReference(redis).WaitFor(redis)` для `catalog-api` і `aggregator` | `Platform.AppHost/AppHost.cs` |
+| L1 `AddMemoryCache(SizeLimit = 10 000)`, L2 `AddRedisDistributedCache("redis")` | `Services/Catalog/Catalog.Api/Program.cs` |
+| Дворівневий cache-aside L1 → L2 → БД, заповнення на зворотному шляху, TTL L1 < L2, System.Text.Json, префікс `catalog:` | `Catalog.Bll/Caching/TwoLevelCache.cs` |
+| Ключі й TTL за типом даних: `catalog:product:{id}` (L1 30 с / L2 10 хв), сторінки списку (10 с / 2 хв), `catalog:categories:all` (5 хв / 1 год) | `Catalog.Bll/Caching/TwoLevelCache.cs` (`CacheKeys`) |
+| Інвалідація одразу після `SaveChangesAsync` (картка + «покоління» списків), причина в лозі | `Catalog.Bll/Services/ProductService.cs` |
+| Прогрівання кешу (категорії, перша сторінка) | `Catalog.Bll/Caching/CacheWarmupService.cs` |
+| Метрики `cache.hits` / `cache.misses` з тегом `cache.level` (L1/L2), Meter `Platform.Cache` у ServiceDefaults | `Catalog.Bll/Caching/TwoLevelCache.cs`, `Platform.ServiceDefaults/Extensions.cs` |
+| Контракти `.proto` (Server у сервісах, Client в Aggregator) | `Services/*/…/Protos/*.proto`, `Platform.Aggregator.csproj` |
+| gRPC-адаптери над BLL з `RpcException` (InvalidArgument / NotFound) | `Catalog.Api/Grpc`, `Orders.Api/Grpc`, `Reviews.WebApi/Grpc` |
+| Серверний interceptor логування (метод, peer, статус, тривалість) і клієнтський interceptor CorrelationId → gRPC Metadata | `Platform.ServiceDefaults/GrpcLoggingInterceptor.cs` |
+| Aggregator: `AddGrpcClient` × 3 через service discovery, `Task.WhenAll`, `RpcException` (Unavailable/DeadlineExceeded) → warnings, кеш картки в Redis 45 с (часткові не кешуються) | `Platform.Aggregator/` |
+
+REST і gRPC обслуговуються одним Kestrel-endpoint у режимі `Http1AndHttp2` (`appsettings.json` → `Kestrel:EndpointDefaults`).
+Якщо Redis недоступний, `TwoLevelCache` логує попередження і працює з L1 + БД — сервіс не падає.
+
+### Порівняння HTTP (Лаб. 05) і gRPC (Лаб. 06)
+Методика: `dotnet run --project Platform.AppHost`, 20 разів `GET http://localhost:5000/api/order-cards/1` з
+`?nocache` (або очистивши ключ `aggregator:order-card:1` у Redis), у Dashboard → Traces порівняти тривалість span-а
+`GET /api/order-cards/{orderId}` для коміту гілки `lab-05` (HTTP/JSON) і `lab-06` (gRPC/HTTP2) — медіану й p95.
+gRPC виграє за рахунок бінарної серіалізації Protobuf і мультиплексування паралельних викликів в одному HTTP/2-з'єднанні
+(замість окремого з'єднання на кожен паралельний HTTP/1.1-запит); batch-метод `GetProductsByIds` замінює N викликів Каталогу одним.

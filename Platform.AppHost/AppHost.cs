@@ -17,6 +17,11 @@ var mongo = builder.AddMongoDB("mongo")
     .WithLifetime(ContainerLifetime.Persistent);
 var reviewsDb = mongo.AddDatabase("ReviewsDb");
 
+// Redis: L2-кеш Каталогу та кеш агрегованих відповідей; том → кеш переживає перезапуск контейнера.
+var redis = builder.AddRedis("redis")
+    .WithDataVolume("eshop-redis-data")
+    .WithLifetime(ContainerLifetime.Persistent);
+
 // ---------- Мікросервіси ----------
 var ordersApi = builder.AddProject<Projects.Orders_Api>("orders-api")
     .WithReference(ordersDb)
@@ -24,7 +29,9 @@ var ordersApi = builder.AddProject<Projects.Orders_Api>("orders-api")
 
 var catalogApi = builder.AddProject<Projects.Catalog_Api>("catalog-api")
     .WithReference(catalogDb)
-    .WaitFor(catalogDb);                       // міграції та сідінг застосовує сам сервіс
+    .WaitFor(catalogDb)
+    .WithReference(redis)
+    .WaitFor(redis);                       // міграції та сідінг застосовує сам сервіс
 
 var reviewsApi = builder.AddProject<Projects.Reviews_WebApi>("reviews-api")
     .WithReference(reviewsDb)
@@ -32,6 +39,7 @@ var reviewsApi = builder.AddProject<Projects.Reviews_WebApi>("reviews-api")
 
 // ---------- Aggregator: typed HttpClients через service discovery (логічні імена ресурсів) ----------
 var aggregator = builder.AddProject<Projects.Platform_Aggregator>("aggregator")
+    .WithReference(redis).WaitFor(redis)
     .WithReference(ordersApi).WaitFor(ordersApi)
     .WithReference(catalogApi).WaitFor(catalogApi)
     .WithReference(reviewsApi).WaitFor(reviewsApi);

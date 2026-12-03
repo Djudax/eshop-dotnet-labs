@@ -12,6 +12,7 @@ var connectionString = builder.Configuration.GetConnectionString("OrdersDb")
 
 builder.Services.AddOrdersBll(connectionString, builder.Configuration["AutoMapper:LicenseKey"]);   // UoW (Scoped) + сервіси + AutoMapper
 
+builder.Services.AddPlatformGrpc(builder.Environment.IsDevelopment());   // gRPC для Aggregator
 builder.Services.AddControllers();
 builder.Services.AddProblemDetails(o => o.CustomizeProblemDetails = ctx =>
 {
@@ -24,6 +25,7 @@ builder.Services.AddSwaggerGen();
 
 var app = builder.Build();
 
+app.UseMiddleware<CorrelationIdMiddleware>();   // X-Correlation-ID: з запиту або новий → LogContext + відповідь
 app.MapDefaultEndpoints();            // CorrelationId + request logging + /health, /alive
 app.UseExceptionHandler();
 app.UseStatusCodePages();
@@ -35,6 +37,7 @@ if (app.Environment.IsDevelopment())
 }
 
 app.MapControllers();
+app.MapGrpcService<Orders.Api.Grpc.OrdersGrpcService>();
 app.Run();
 
 public partial class Program;

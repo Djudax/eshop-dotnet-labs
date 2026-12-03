@@ -10,16 +10,12 @@ namespace Reviews.Infrastructure;
 
 public static class DependencyInjection
 {
-    public static IServiceCollection AddInfrastructure(this IServiceCollection services, IConfiguration configuration)
+    public static IServiceCollection AddInfrastructure(this IServiceCollection services, IConfiguration configuration, string connectionString)
     {
         services.AddOptions<MongoDbSettings>()
             .Bind(configuration.GetSection(MongoDbSettings.SectionName))
-            .PostConfigure(s =>
-            {
-                // Aspire передає ConnectionStrings__ReviewsDb — має пріоритет над секцією MongoDb.
-                var cs = configuration.GetConnectionString("ReviewsDb");
-                if (!string.IsNullOrWhiteSpace(cs)) s.ConnectionString = cs;
-            })
+            // Рядок підключення приходить з ConnectionStrings:ReviewsDb (Aspire) і має пріоритет над секцією MongoDb.
+            .PostConfigure(s => s.ConnectionString = connectionString)
             .Validate(s => !string.IsNullOrWhiteSpace(s.ConnectionString) && !string.IsNullOrWhiteSpace(s.DatabaseName),
                 "MongoDb settings are invalid")
             .ValidateOnStart();

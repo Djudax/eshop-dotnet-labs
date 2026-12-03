@@ -1,4 +1,5 @@
 using AutoMapper;
+using Catalog.Bll.Caching;
 using Catalog.Bll.Dto;
 using Catalog.Bll.Specifications;
 using Catalog.Dal.Interfaces;
@@ -26,23 +27,40 @@ public interface IProductService
 /// Бізнес-операції каталогу. Працює лише через Unit of Work (без прямого DbContext).
 /// Інваріанти сутності (ціна &gt; 0, залишок) перевіряє Product; сервіс — правила, що потребують даних з БД.
 /// </summary>
-public sealed class ProductService(IUnitOfWork uow, IMapper mapper, ILogger<ProductService> logger) : IProductService
+public sealed class ProductService(IUnitOfWork uow, IMapper mapper, ITwoLevelCache cache, ILogger<ProductService> logger) : IProductService
 {
     /// <summary>Власне джерело spans бізнес-операцій каталогу ("Catalog.*" у ServiceDefaults).</summary>
     public static readonly System.Diagnostics.ActivitySource Activity = new("Catalog.Bll");
 
+    /// <summary>Read-heavy: сторінка каталогу через cache-aside (L1 → L2 → БД); ключ = покоління списків + параметри запиту.</summary>
     public async Task<PagedResult<ProductDto>> GetListAsync(ProductQuery query, CancellationToken ct = default)
     {
-        var total = await uow.Products.CountAsync(new ProductsFilterSpec(query, paged: false), ct);   // COUNT(*) у БД
-        var items = await uow.Products.ListAsync(new ProductsFilterSpec(query), ct);                  // OFFSET/FETCH у БД
-        return new PagedResult<ProductDto>(mapper.Map<List<ProductDto>>(items), total, query.SafePage, query.SafePageSize);
+        var generation = await cache.GetListGenerationAsync(ct);
+        var key = CacheKeys.ProductList(generation,
+            $"p{query.SafePage}:s{query.SafePageSize}:q{query.Search}:min{query.MinPrice}:max{query.MaxPrice}:b{query.BrandId}:c{query.CategoryId}:st{query.InStock}:{query.SortBy}:{query.SortDir}".ToLowerInvariant());
+
+        return await cache.GetOrCreateAsync(key, CacheKeys.ProductPage, async token =>
+        {
+            var total = await uow.Products.CountAsync(new ProductsFilterSpec(query, paged: false), token);   // COUNT(*) у БД
+            var items = await uow.Products.ListAsync(new ProductsFilterSpec(query), token);                  // OFFSET/FETCH у БД
+            return new PagedResult<ProductDto>(mapper.Map<List<ProductDto>>(items), total, query.SafePage, query.SafePageSize);
+        }, ct);
     }
 
+    /// <summary>Картка товару: cache-aside з ключем catalog:product:{id}.</summary>
     public async Task<ProductDetailsDto> GetByIdAsync(int id, CancellationToken ct = default)
+        => await cache.GetOrCreateAsync(CacheKeys.Product(id), CacheKeys.ProductCard, async token =>
+        {
+            var product = await uow.Products.GetWithDetailsAsync(id, token)                              // eager loading
+                          ?? throw new EntityNotFoundException(nameof(Product), id);
+            return mapper.Map<ProductDetailsDto>(product);
+        }, ct);
+
+    /// <summary>Інвалідація одразу після успішного запису: картка + усі сторінки списку.</summary>
+    private async Task InvalidateAsync(int? productId, string reason, CancellationToken ct)
     {
-        var product = await uow.Products.GetWithDetailsAsync(id, ct)                                 // eager loading
-                      ?? throw new EntityNotFoundException(nameof(Product), id);
-        return mapper.Map<ProductDetailsDto>(product);
+        if (productId is not null) await cache.RemoveAsync(CacheKeys.Product(productId.Value), reason, ct);
+        await cache.InvalidateListsAsync(reason, ct);
     }
 
     public async Task<IReadOnlyList<ProductDto>> GetLowStockAsync(int threshold, CancellationToken ct = default)
@@ -77,6 +95,7 @@ public sealed class ProductService(IUnitOfWork uow, IMapper mapper, ILogger<Prod
 
         await uow.Products.AddAsync(product, ct);
         await uow.SaveChangesAsync(ct);                                  // один раз наприкінці операції
+        await InvalidateAsync(null, $"product {product.Id} created", ct);
 
         logger.LogInformation("Product {ProductId} created with SKU {Sku} at {Price}", product.Id, product.Sku, product.Price);
         return mapper.Map<ProductDto>(product);
@@ -88,6 +107,7 @@ public sealed class ProductService(IUnitOfWork uow, IMapper mapper, ILogger<Prod
         product.Rename(input.Name);
         product.ChangePrice(input.Price);
         await uow.SaveChangesAsync(ct);
+        await InvalidateAsync(id, "product updated", ct);
     }
 
     public async Task<ProductDto> ChangePriceAsync(int id, decimal price, CancellationToken ct = default)
@@ -98,6 +118,7 @@ public sealed class ProductService(IUnitOfWork uow, IMapper mapper, ILogger<Prod
         var old = product.Price;
         product.ChangePrice(price);
         await uow.SaveChangesAsync(ct);
+        await InvalidateAsync(id, $"price changed {old} -> {price}", ct);
         logger.LogInformation("Product {ProductId} price changed {OldPrice} -> {NewPrice}", id, old, price);
         return mapper.Map<ProductDto>(product);
     }
@@ -110,6 +131,7 @@ public sealed class ProductService(IUnitOfWork uow, IMapper mapper, ILogger<Prod
         var product = await LoadAsync(id, ct);
         product.RemoveStock(quantity);                                   // DomainException → 409
         await uow.SaveChangesAsync(ct);                                  // RowVersion захищає від гонки
+        await InvalidateAsync(id, $"stock removed: {quantity}", ct);
         logger.LogInformation("Removed {Quantity} units of product {ProductId}, left {Stock}", quantity, id, product.AvailableStock);
         return mapper.Map<ProductDto>(product);
     }
@@ -119,6 +141,7 @@ public sealed class ProductService(IUnitOfWork uow, IMapper mapper, ILogger<Prod
         var product = await LoadAsync(id, ct);
         product.AddStock(quantity);
         await uow.SaveChangesAsync(ct);
+        await InvalidateAsync(id, $"stock added: {quantity}", ct);
         return mapper.Map<ProductDto>(product);
     }
 
@@ -127,6 +150,7 @@ public sealed class ProductService(IUnitOfWork uow, IMapper mapper, ILogger<Prod
         var product = await LoadAsync(id, ct);
         uow.Products.Delete(product);
         await uow.SaveChangesAsync(ct);
+        await InvalidateAsync(id, "product deleted", ct);
         logger.LogInformation("Product {ProductId} deleted", id);
     }
 
