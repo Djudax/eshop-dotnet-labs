@@ -222,3 +222,23 @@ dotnet run --project Catalog.Api          # http://localhost:5102/swagger
 
 **Логи SQL:** категорія `Microsoft.EntityFrameworkCore.Database.Command` = Information: `GET /api/products/1` дає один
 `SELECT … LEFT JOIN …` (eager), `GET /api/categories/1/products` — два запити (explicit).
+
+## Лаб. 04 — сервіс Відгуків (Clean Architecture + CQRS/MediatR + MongoDB)
+
+`Services/Reviews/Reviews.Domain ← Reviews.Application ← Reviews.Infrastructure ← Reviews.WebApi`
+(Domain не має залежностей; Infrastructure реалізує інтерфейси внутрішніх шарів; WebApi — композиційний корінь).
+
+| Шар | Вміст |
+|---|---|
+| Domain | `BaseEntity` (Id, аудит, Version), `ValueObject`; VO `Author`, `Rating`, `Comment` (незмінні); агрегат `Review` з приватним `_comments` і методами `Create/Edit/AddComment`; `IReviewRepository`; доменні винятки |
+| Application | `Commands/` Create/Update/AddComment/Delete — окремі обробники й валідатори; `Queries/` GetById/GetList через `IReviewQueries` (пагінація в MongoDB); `Behaviors/` Logging → Validation → Performance; AutoMapper-профіль; `AddApplication()` |
+| Infrastructure | `MongoDbContext` (IOptions&lt;MongoDbSettings&gt;), `BsonMappings` (BsonClassMap, conventions, без атрибутів у домені), `ReviewRepository` (ReplaceOne за `Id + version` → оптимістична конкурентність), `ReviewQueries`, `MongoInitializer` (індекси + ідемпотентний сідінг), `AddInfrastructure()` |
+| WebApi | `ReviewsController` лише через `ISender`, Swagger, `GlobalExceptionHandler` (FluentValidation → 400, NotFound → 404, Concurrency/Duplicate/`MongoWriteException DuplicateKey` → 409, `MongoConnectionException`/Timeout → 503), `AddWebApi()` |
+
+Запуск: `docker run -d -p 27017:27017 mongo:7` → `dotnet run --project Services/Reviews/Reviews.WebApi` (http://localhost:5103/swagger)
+або `dotnet run --project Platform.AppHost` (Aspire підніме MongoDB і передасть `ConnectionStrings__ReviewsDb`).
+Конфігурація — секція `MongoDb` у `appsettings.json` (валідується на старті).
+
+API: `GET /api/reviews?productId=&authorUserId=&minRating=&search=&sortBy=createdAt|rating&sortDir=&page=&pageSize=`,
+`GET /api/reviews/{id}`, `POST /api/reviews` (201), `PUT /api/reviews/{id}` (з `expectedVersion`, 409 при конфлікті),
+`POST /api/reviews/{id}/comments`, `DELETE /api/reviews/{id}` (204).
