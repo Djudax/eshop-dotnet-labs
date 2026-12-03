@@ -1,33 +1,48 @@
 var builder = DistributedApplication.CreateBuilder(args);
 
-// SQL Server у контейнері; пароль — параметр-секрет (user-secrets / Dashboard)
+// ---------- Інфраструктура: контейнери з постійним сховищем ----------
+// SQL Server: пароль — параметр-секрет (user-secrets / Dashboard); том + Persistent lifetime → дані переживають перезапуск.
 var sqlPassword = builder.AddParameter("sql-password", secret: true);
 var sql = builder.AddSqlServer("sql", sqlPassword)
-    .WithDataVolume()
+    .WithDataVolume("eshop-sql-data")
     .WithLifetime(ContainerLifetime.Persistent);
 
-// Ім'я ресурсу = ім'я рядка підключення з appsettings.json сервісу ("OrdersDb"),
-// тому Aspire передає ConnectionStrings__OrdersDb без змін у коді Orders.Api.
+// Ім'я ресурсу БД = ім'я рядка підключення в appsettings.json сервісу → Aspire передає ConnectionStrings__<Name>
+// і сервіси інтегруються без змін у коді доступу до даних.
 var ordersDb = sql.AddDatabase("OrdersDb");
+var catalogDb = sql.AddDatabase("CatalogDb");
 
-builder.AddProject<Projects.Orders_Api>("orders-api")
+var mongo = builder.AddMongoDB("mongo")
+    .WithDataVolume("eshop-mongo-data")
+    .WithLifetime(ContainerLifetime.Persistent);
+var reviewsDb = mongo.AddDatabase("ReviewsDb");
+
+// ---------- Мікросервіси ----------
+var ordersApi = builder.AddProject<Projects.Orders_Api>("orders-api")
     .WithReference(ordersDb)
     .WaitFor(ordersDb);
 
-// Каталог (EF Core): міграції та сідінг застосовуються самим сервісом після старту.
-var catalogDb = sql.AddDatabase("CatalogDb");
-
-builder.AddProject<Projects.Catalog_Api>("catalog-api")
+var catalogApi = builder.AddProject<Projects.Catalog_Api>("catalog-api")
     .WithReference(catalogDb)
-    .WaitFor(catalogDb);
+    .WaitFor(catalogDb);                       // міграції та сідінг застосовує сам сервіс
 
-// Відгуки (MongoDB): індекси й сідінг створює сам сервіс (MongoInitializer).
-var reviewsDb = builder.AddMongoDB("mongo")
-    .WithDataVolume()
-    .AddDatabase("ReviewsDb");
-
-builder.AddProject<Projects.Reviews_WebApi>("reviews-api")
+var reviewsApi = builder.AddProject<Projects.Reviews_WebApi>("reviews-api")
     .WithReference(reviewsDb)
-    .WaitFor(reviewsDb);
+    .WaitFor(reviewsDb);                       // індекси та сідінг — MongoInitializer
+
+// ---------- Aggregator: typed HttpClients через service discovery (логічні імена ресурсів) ----------
+var aggregator = builder.AddProject<Projects.Platform_Aggregator>("aggregator")
+    .WithReference(ordersApi).WaitFor(ordersApi)
+    .WithReference(catalogApi).WaitFor(catalogApi)
+    .WithReference(reviewsApi).WaitFor(reviewsApi);
+
+// ---------- API Gateway (YARP): єдина точка входу на фіксованому порту http://localhost:5000 ----------
+builder.AddProject<Projects.Platform_ApiGateway>("api-gateway")
+    .WithEndpoint("http", e => { e.Port = 5000; e.IsProxied = false; })
+    .WithReference(ordersApi).WaitFor(ordersApi)
+    .WithReference(catalogApi).WaitFor(catalogApi)
+    .WithReference(reviewsApi).WaitFor(reviewsApi)
+    .WithReference(aggregator).WaitFor(aggregator)
+    .WithExternalHttpEndpoints();
 
 builder.Build().Run();

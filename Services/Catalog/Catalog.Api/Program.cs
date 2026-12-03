@@ -1,21 +1,15 @@
 using Catalog.Api.Infrastructure;
 using Catalog.Bll;
 using Catalog.Dal.Seeding;
-using Serilog;
-using Serilog.Events;
 
 var builder = WebApplication.CreateBuilder(args);
 
+// Інтеграція в платформу (Лаб. 05): Serilog (рівні — appsettings.json), OpenTelemetry, CorrelationId,
+// health checks — з Platform.ServiceDefaults. SQL-команди EF Core логуються (Information) і трасуються.
+builder.AddServiceDefaults();
+
 var connectionString = builder.Configuration.GetConnectionString("CatalogDb")
     ?? throw new InvalidOperationException("Connection string 'CatalogDb' is missing");
-
-// Serilog: рівні й sink-и — у appsettings.json (секція "Serilog"); SQL-команди EF Core — Information,
-// щоб у лозі було видно: eager = 1 запит, explicit = 2 запити.
-builder.Host.UseSerilog((ctx, cfg) => cfg
-    .ReadFrom.Configuration(ctx.Configuration)
-    .MinimumLevel.Override("Microsoft.EntityFrameworkCore.Database.Command", LogEventLevel.Information)
-    .Enrich.FromLogContext()
-    .Enrich.WithProperty("Service", "catalog-api"));
 
 builder.Services.AddCatalogBll(connectionString, builder.Configuration["AutoMapper:LicenseKey"]);
 
@@ -36,14 +30,9 @@ var seed = !app.Environment.IsProduction() && app.Configuration.GetValue("Seedin
 if (app.Configuration.GetValue("Database:MigrateOnStartup", true))
     await DbInitializer.MigrateAndSeedAsync(app.Services, seed);
 
-app.UseMiddleware<CorrelationIdMiddleware>();
+app.MapDefaultEndpoints();            // CorrelationId + request logging (RequestPath, UserId) + /health, /alive
 app.UseExceptionHandler();
 app.UseStatusCodePages();
-app.UseSerilogRequestLogging(o => o.EnrichDiagnosticContext = (diag, http) =>
-{
-    diag.Set("RequestPath", http.Request.Path);
-    diag.Set("UserId", http.User.Identity?.Name ?? "anonymous");
-});
 
 if (app.Environment.IsDevelopment())
 {

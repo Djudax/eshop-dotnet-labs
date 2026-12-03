@@ -28,6 +28,9 @@ public interface IProductService
 /// </summary>
 public sealed class ProductService(IUnitOfWork uow, IMapper mapper, ILogger<ProductService> logger) : IProductService
 {
+    /// <summary>Власне джерело spans бізнес-операцій каталогу ("Catalog.*" у ServiceDefaults).</summary>
+    public static readonly System.Diagnostics.ActivitySource Activity = new("Catalog.Bll");
+
     public async Task<PagedResult<ProductDto>> GetListAsync(ProductQuery query, CancellationToken ct = default)
     {
         var total = await uow.Products.CountAsync(new ProductsFilterSpec(query, paged: false), ct);   // COUNT(*) у БД
@@ -53,6 +56,8 @@ public sealed class ProductService(IUnitOfWork uow, IMapper mapper, ILogger<Prod
 
     public async Task<ProductDto> CreateAsync(CreateProductDto input, CancellationToken ct = default)
     {
+        using var span = Activity.StartActivity("catalog.product.create");
+        span?.SetTag("product.sku", input.Sku);
         var sku = input.Sku.Trim().ToUpperInvariant();
         if (await uow.Products.ExistsBySkuAsync(sku, ct))
             throw new ConflictException($"Product with SKU '{sku}' already exists");
@@ -87,6 +92,8 @@ public sealed class ProductService(IUnitOfWork uow, IMapper mapper, ILogger<Prod
 
     public async Task<ProductDto> ChangePriceAsync(int id, decimal price, CancellationToken ct = default)
     {
+        using var span = Activity.StartActivity("catalog.price.change");
+        span?.SetTag("product.id", id);
         var product = await LoadAsync(id, ct);
         var old = product.Price;
         product.ChangePrice(price);
@@ -97,6 +104,9 @@ public sealed class ProductService(IUnitOfWork uow, IMapper mapper, ILogger<Prod
 
     public async Task<ProductDto> RemoveStockAsync(int id, int quantity, CancellationToken ct = default)
     {
+        using var span = Activity.StartActivity("catalog.stock.remove");
+        span?.SetTag("product.id", id);
+        span?.SetTag("stock.quantity", quantity);
         var product = await LoadAsync(id, ct);
         product.RemoveStock(quantity);                                   // DomainException → 409
         await uow.SaveChangesAsync(ct);                                  // RowVersion захищає від гонки

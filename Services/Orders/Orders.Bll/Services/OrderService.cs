@@ -21,6 +21,9 @@ public interface IOrderService
 /// <summary>Єдиний власник бізнес-логіки замовлень. Працює лише через Unit of Work.</summary>
 public sealed class OrderService(IUnitOfWork uow, IMapper mapper, ILogger<OrderService> logger) : IOrderService
 {
+    /// <summary>Власне джерело spans бізнес-операцій (підключене в ServiceDefaults як "Orders.*").</summary>
+    public static readonly System.Diagnostics.ActivitySource Activity = new("Orders.Bll");
+
     public async Task<OrderDto> GetByIdAsync(long id, CancellationToken ct)
     {
         var order = await uow.Orders.GetWithItemsAsync(id, ct)
@@ -42,6 +45,9 @@ public sealed class OrderService(IUnitOfWork uow, IMapper mapper, ILogger<OrderS
             throw new ValidationException("Duplicate products in order",
                 new Dictionary<string, string[]> { ["Items"] = ["Each product may appear only once"] });
 
+        using var span = Activity.StartActivity("order.create");
+        span?.SetTag("customer.id", input.CustomerId);
+        span?.SetTag("order.items_count", input.Items.Count);
         await uow.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
         try
         {
@@ -75,6 +81,8 @@ public sealed class OrderService(IUnitOfWork uow, IMapper mapper, ILogger<OrderS
             }
             await uow.Orders.RecalculateTotalAsync(orderId, ct);
             await uow.CommitAsync(ct);
+            span?.SetTag("order.id", orderId);
+            span?.AddEvent(new System.Diagnostics.ActivityEvent("order.created"));
 
             logger.LogInformation("Order {OrderId} created for customer {CustomerId} with {ItemsCount} items",
                 orderId, input.CustomerId, input.Items.Count);
@@ -93,6 +101,8 @@ public sealed class OrderService(IUnitOfWork uow, IMapper mapper, ILogger<OrderS
     /// </summary>
     public async Task ConfirmOrderAsync(long orderId, CancellationToken ct)
     {
+        using var span = Activity.StartActivity("order.confirm");
+        span?.SetTag("order.id", orderId);
         await uow.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
         try
         {
@@ -109,8 +119,10 @@ public sealed class OrderService(IUnitOfWork uow, IMapper mapper, ILogger<OrderS
             logger.LogInformation("Order {OrderId} confirmed, {ItemsCount} items, status {Status}",
                 orderId, order.Items.Count, OrderStatus.StockConfirmed);
         }
-        catch
+        catch (Exception ex)
         {
+            span?.SetStatus(System.Diagnostics.ActivityStatusCode.Error, ex.Message);
+            logger.LogWarning("Order {OrderId} confirmation rolled back: {Reason}", orderId, ex.Message);
             await uow.RollbackAsync(ct);                                // статус повертається назад
             throw;
         }

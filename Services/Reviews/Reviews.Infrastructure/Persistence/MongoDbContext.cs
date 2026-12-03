@@ -23,6 +23,9 @@ public sealed class MongoDbContext
         BsonMappings.Register();
         var clientSettings = MongoClientSettings.FromConnectionString(settings.ConnectionString);
         clientSettings.ServerSelectionTimeout = TimeSpan.FromSeconds(5);
+        // Трасування команд MongoDB в OpenTelemetry (ActivitySource "MongoDB.Driver.Core.Extensions.DiagnosticSources").
+        clientSettings.ClusterConfigurator = cb => cb.Subscribe(
+            new MongoDB.Driver.Core.Extensions.DiagnosticSources.DiagnosticsActivityEventSubscriber(new() { CaptureCommandText = true }));
         Client = new MongoClient(clientSettings);
         Database = Client.GetDatabase(settings.DatabaseName);
         Reviews = Database.GetCollection<Review>(settings.ReviewsCollection);

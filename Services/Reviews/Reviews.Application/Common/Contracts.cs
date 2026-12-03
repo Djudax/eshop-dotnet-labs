@@ -1,8 +1,18 @@
 using AutoMapper;
+using MediatR;
 using Reviews.Domain.Entities;
 
 namespace Reviews.Application.Common;
 
+// ---------- Базові CQRS-контракти ----------
+/// <summary>Команда (змінює стан) без результату.</summary>
+public interface ICommand : IRequest;
+/// <summary>Команда з результатом.</summary>
+public interface ICommand<out TResult> : IRequest<TResult>;
+/// <summary>Запит (лише читання).</summary>
+public interface IQuery<out TResult> : IRequest<TResult>;
+
+// ---------- DTO ----------
 public record AuthorDto(string UserId, string DisplayName);
 public record CommentDto(AuthorDto Author, string Text, DateTime CreatedAt);
 public record ReviewDto(string Id, long ProductId, string ProductName, AuthorDto Author, int Rating,
@@ -18,13 +28,17 @@ public record PagedResult<T>(IReadOnlyList<T> Items, long TotalCount, int Page, 
 public record ReviewFilter(long? ProductId, string? AuthorUserId, int? MinRating, string? Search,
     string SortBy, bool Descending, int Page, int PageSize);
 
-/// <summary>Read-сторона CQRS: запити читають MongoDB напряму (без агрегатної логіки), пагінація — Skip/Limit у БД.</summary>
+/// <summary>
+/// Read-сторона CQRS (інтерфейс у внутрішньому шарі Application, реалізація — Infrastructure):
+/// читає MongoDB проєкцією одразу в DTO, пагінація — Skip/Limit на сервері.
+/// </summary>
 public interface IReviewQueries
 {
-    Task<Review?> GetByIdAsync(string id, CancellationToken ct = default);
-    Task<(IReadOnlyList<Review> Items, long Total)> GetListAsync(ReviewFilter filter, CancellationToken ct = default);
+    Task<ReviewDto?> GetByIdAsync(string id, CancellationToken ct = default);
+    Task<PagedResult<ReviewDto>> GetListAsync(ReviewFilter filter, CancellationToken ct = default);
 }
 
+/// <summary>Мапінг агрегату → DTO (VO Author/Rating, вкладений масив Comments) для відповідей команд.</summary>
 public class ReviewsProfile : Profile
 {
     public ReviewsProfile()
