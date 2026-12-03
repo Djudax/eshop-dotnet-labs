@@ -167,3 +167,58 @@ curl -X POST http://localhost:5101/api/customers -H "Content-Type: application/j
      -d '{"email":"sean@example.com","fullName":"Sean O'"'"'Brien"}'        # 201; спецсимволи безпечні (параметри)
 curl -X DELETE http://localhost:5101/api/orders/1                         # 204
 ```
+
+## Лаб. 03 — сервіс Каталогу (EF Core Code First, тришарова архітектура)
+
+`Services/Catalog/Catalog.Api | Catalog.Bll | Catalog.Dal | Catalog.Domain` — та сама будова, що й Orders, але DAL на EF Core.
+
+| Вимога | Де |
+|---|---|
+| Сутності з інкапсульованими правилами (`Product.ChangePrice/RemoveStock/AddStock`, private setters) | `Catalog.Domain/Entities` |
+| `IEntityTypeConfiguration<T>` для кожної сутності, `ApplyConfigurationsFromAssembly` в `OnModelCreating` | `Catalog.Dal/Configurations`, `CatalogDbContext.cs` |
+| 1:1 `Product↔ProductDetail`, 1:N `Product→ProductImage`, `Brand→Product`, M:N через `ProductCategory(AddedAt)` | там само |
+| Міграція `InitialCreate` + ідемпотентний SQL-скрипт | `Catalog.Dal/Migrations/` |
+| Async Generic Repository на `DbSet<T>` + Unit of Work (один `SaveChangesAsync`) | `Catalog.Dal/Repositories`, `UnitOfWork.cs` |
+| Eager (`ProductRepository.GetWithDetailsAsync`), Explicit (`CategoryRepository.GetWithProductsAsync`), LINQ M:N (`ProductCategoryRepository`) | `Catalog.Dal/Repositories/Repositories.cs` |
+| Сервіси, DTO, AutoMapper, FluentValidation | `Catalog.Bll` |
+| Specification pattern (Ardalis): `ProductsFilterSpec`, `LowStockProductsSpec`, `ProductsByBrandSpec` | `Catalog.Bll/Specifications` |
+| Сідінг: `HasData` (Brands, Categories) + програмний `DbInitializer` після `MigrateAsync` | `Catalog.Dal/Seeding`, `Catalog.Api/Program.cs` |
+| ProblemDetails: 404 / 400 (ValidationProblemDetails) / 409 / 500 | `Catalog.Api/Infrastructure/GlobalExceptionHandler.cs` |
+| Serilog: console + JSON-file, `CorrelationId`, `UserId`, `RequestPath`, SQL-команди EF Core | `Program.cs`, `appsettings*.json` |
+
+### Запуск і міграції
+```bash
+dotnet tool install --global dotnet-ef
+cd Services/Catalog
+dotnet ef migrations add <Name> --project Catalog.Dal --startup-project Catalog.Api
+dotnet ef database update --project Catalog.Dal --startup-project Catalog.Api
+dotnet ef migrations script --idempotent --project Catalog.Dal --startup-project Catalog.Api -o Catalog.Dal/Migrations/InitialCreate.sql
+dotnet run --project Catalog.Api          # http://localhost:5102/swagger
+```
+Сервіс сам застосовує міграції на старті (`Database:MigrateOnStartup`) і сідить дані, якщо середовище не Production
+та `Seeding:Enabled=true` (у `appsettings.Production.json` вимкнено — сумісно з CI/CD). Повторний запуск дублів не створює
+(товари вставляються лише за відсутнім SKU, довідники — `HasData` з фіксованими Id). Або через Aspire: `dotnet run --project Platform.AppHost`.
+
+### API
+| Метод | Маршрут | Коди |
+|---|---|---|
+| GET | `/api/products?page=2&pageSize=5&search=&minPrice=&maxPrice=&brandId=&categoryId=&inStock=&sortBy=name|price|stock|created&sortDir=asc|desc` | 200, 400 |
+| GET | `/api/products/{id}` (eager loading) | 200, 404 |
+| GET | `/api/products/low-stock?threshold=5`, `/api/products/by-brand/{brandId}` (специфікації) | 200, 404 |
+| POST | `/api/products` | 201 + Location, 400, 409 (дубль SKU) |
+| PUT | `/api/products/{id}` · PATCH `/api/products/{id}/price` | 204 / 200, 400, 404 |
+| POST | `/api/products/{id}/stock/remove` · `/stock/add` | 200, 404, 409 (недостатньо залишку) |
+| DELETE | `/api/products/{id}` | 204, 404 |
+| GET | `/api/categories`, `/api/categories/{id}/products` (explicit), `/api/categories/{name}/recent?days=30` (M:N), `/api/categories/stats` | 200, 404 |
+
+**Пагінація:** метадані (`items, totalCount, page, pageSize, totalPages, hasNext, hasPrevious`) — у тілі відповіді й
+дублюються в заголовку `X-Pagination`. `pageSize` за замовчуванням 20, максимум 100. Фільтри, сортування (whitelist полів)
+і `Skip/Take` застосовуються в специфікації до `ToListAsync()` → SQL `WHERE … ORDER BY … OFFSET … FETCH`; `totalCount` — окремий `COUNT(*)`.
+
+**Валідація:** DataAnnotations — прості правила (`Required`, `StringLength`, `Range`) на DTO; FluentValidation —
+формат SKU, точність ціни, взаємозалежні поля, параметри запиту. Валідатори викликаються явно в контролерах
+(`AddValidatorsFromAssemblyContaining`, без застарілого `AddFluentValidation`) → `ValidationProblemDetails`.
+Перевірки, що потребують БД (унікальність SKU → 409, існування бренду/категорії → 400), — у сервісі.
+
+**Логи SQL:** категорія `Microsoft.EntityFrameworkCore.Database.Command` = Information: `GET /api/products/1` дає один
+`SELECT … LEFT JOIN …` (eager), `GET /api/categories/1/products` — два запити (explicit).
