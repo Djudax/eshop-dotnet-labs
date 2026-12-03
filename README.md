@@ -103,4 +103,67 @@ docs/   contexts.md · erd.md · mongo-documents.md
 db/p1/  schema.sql · procedures.sql · seed.sql   (OrdersDb)
 db/p2/  schema.sql · seed.sql                    (CatalogDb)
 db/p3/  collections.js · seed.js                 (ReviewsDb, MongoDB)
+Platform.slnx                                    одне рішення на всю платформу
+Platform.AppHost/                                оркестрація .NET Aspire
+Services/Orders/  Orders.Api · Orders.Bll · Orders.Dal · Orders.Domain   (Лаб. 02)
+```
+
+---
+
+## Лаб. 02 — сервіс Замовлень (тришарова архітектура, ADO.NET + Dapper)
+
+### Схема рішення
+
+```
+Orders.Api  ──►  Orders.Bll  ──►  Orders.Dal  ──►  SQL Server (OrdersDb)
+   │                 │                │
+   └───────── Orders.Domain (моделі, доменні винятки) ◄─┘
+```
+
+| Проєкт | Вміст |
+|---|---|
+| `Orders.Api` | тонкі контролери (attribute routing, `ActionResult<T>`, `CancellationToken`), `DomainExceptionHandler` → ProblemDetails, Swagger, Serilog |
+| `Orders.Bll` | сервіси `OrderService`/`CustomerService`/`ProductService`, DTO з DataAnnotations, профіль AutoMapper `OrdersProfile`, реєстрація DI |
+| `Orders.Dal` | `IGenericRepository<T>`, `BaseDapperRepository<T>`; `CustomerRepository` — **чистий ADO.NET**; `OrderRepository`, `ProductRepository` — **Dapper** (multi-mapping, процедури); `UnitOfWork` |
+| `Orders.Domain` | моделі `Order`, `OrderItem`, `OrderDetails`, `Customer`, `Product`; `NotFoundException`, `BusinessConflictException`, `ValidationException` |
+
+* **Unit of Work** — одне `SqlConnection` на HTTP-запит (Scoped) і одна `SqlTransaction`, яку репозиторії отримують через `Func<SqlTransaction?>`.
+* **Ізоляція** — `ReadCommitted`: менше блокувань і ризику deadlock; критичні рядки блокуються точково (`UPDLOCK` у процедурах, умовний `UPDATE ... WHERE Stock >= @Qty`). `Serializable` дав би більшу узгодженість ціною блокувань діапазонів. Таймаут команд — 30 с (`Command Timeout`).
+* **Транзакційна операція** `POST /api/orders/{id}/confirm`: `usp_ChangeOrderStatus` (OrderRepository) + списання залишку (ProductRepository); брак товару → `BusinessConflictException` → `Rollback` → статус не змінюється.
+* **Помилки**: `THROW 50001` → 404, `THROW 50002`/UNIQUE 2601/2627 → 409, валідація → 400, решта → 500 (ProblemDetails з `traceId`).
+* **Конкурентність** — optimistic (`ROWVERSION` з Лаб. 01, перевірка в `usp_ChangeOrderStatus`).
+
+### Запуск через .NET Aspire
+
+Потрібно: .NET 9 SDK, Docker Desktop.
+
+```powershell
+cd Platform.AppHost
+dotnet user-secrets set "Parameters:sql-password" "Your_strong_Pass1"
+dotnet run
+```
+
+AppHost піднімає контейнер SQL Server, базу `OrdersDb` (ім'я ресурсу = ім'я рядка підключення) і `orders-api`.
+Після першого старту застосуйте скрипти Лаб. 01 до бази контейнера (рядок підключення видно в Aspire Dashboard):
+
+```powershell
+sqlcmd -S localhost,<port> -U sa -P "Your_strong_Pass1" -C -i db/p1/schema.sql
+sqlcmd -S localhost,<port> -U sa -P "Your_strong_Pass1" -C -i db/p1/procedures.sql
+sqlcmd -S localhost,<port> -U sa -P "Your_strong_Pass1" -C -i db/p1/seed.sql
+```
+
+Без Aspire: `dotnet run --project Services/Orders/Orders.Api` (рядок підключення з `appsettings.json` або `ConnectionStrings__OrdersDb`). Swagger — `/swagger`.
+
+### Приклади запитів
+
+```bash
+curl http://localhost:5101/api/orders/1                                   # 200 / 404
+curl "http://localhost:5101/api/orders?customerId=1&status=Submitted"     # 200
+curl -X POST http://localhost:5101/api/orders -H "Content-Type: application/json" \
+     -d '{"customerId":1,"shippingAddress":"вул. Головна, 1","city":"Чернівці","items":[{"productId":2,"units":1}]}'   # 201 + Location
+curl -X POST http://localhost:5101/api/orders/1/confirm                   # 204; повторно -> 409 ProblemDetails
+curl -X PUT  http://localhost:5101/api/orders/1/status -H "Content-Type: application/json" -d '{"status":"Shipped"}'  # 409 (недопустимий перехід)
+curl -X POST http://localhost:5101/api/customers -H "Content-Type: application/json" \
+     -d '{"email":"sean@example.com","fullName":"Sean O'"'"'Brien"}'        # 201; спецсимволи безпечні (параметри)
+curl -X DELETE http://localhost:5101/api/orders/1                         # 204
 ```
