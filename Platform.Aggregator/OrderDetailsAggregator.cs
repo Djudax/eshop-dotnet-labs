@@ -7,6 +7,7 @@ using Grpc.Core;
 using Microsoft.Extensions.Caching.Distributed;
 using Orders.Grpc;
 using Reviews.Grpc;
+using StackExchange.Redis;
 
 namespace Platform.Aggregator;
 
@@ -61,7 +62,9 @@ public sealed class OrderDetailsAggregator(
 {
     public static readonly ActivitySource Activity = new("Platform.Aggregator");
     private static readonly TimeSpan CacheTtl = TimeSpan.FromSeconds(45);
-    private static readonly TimeSpan CallDeadline = TimeSpan.FromSeconds(3);
+    // Дедлайни узгоджені з TotalRequestTimeout resilience-обробників (Program.cs): критичні — довше, Відгуки — швидко здаються.
+    private static readonly TimeSpan CriticalDeadline = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan ReviewsDeadline = TimeSpan.FromSeconds(4);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     public static string CacheKey(long orderId) => $"aggregator:order-card:{orderId}";
@@ -104,7 +107,7 @@ public sealed class OrderDetailsAggregator(
 
         var reviewTasks = productIds.Select(id => SafeAsync($"reviews.GetProductReviews:{id}",
             () => reviews.GetProductReviewsAsync(new GetProductReviewsRequest { ProductId = id, Take = 3 },
-                deadline: Deadline(), cancellationToken: ct).ResponseAsync, warnings)).ToList();
+                deadline: ReviewsCallDeadline(), cancellationToken: ct).ResponseAsync, warnings)).ToList();
 
         await Task.WhenAll(reviewTasks.Cast<Task>().Append(catalogTask));
         var catalogReply = await catalogTask;
@@ -139,7 +142,8 @@ public sealed class OrderDetailsAggregator(
         return card;
     }
 
-    private static DateTime Deadline() => DateTime.UtcNow.Add(CallDeadline);
+    private static DateTime Deadline() => DateTime.UtcNow.Add(CriticalDeadline);
+    private static DateTime ReviewsCallDeadline() => DateTime.UtcNow.Add(ReviewsDeadline);
     private static decimal Dec(string value) => decimal.Parse(value, CultureInfo.InvariantCulture);
 
     /// <summary>Логує кожен gRPC-виклик з тривалістю і статусом.</summary>
@@ -185,9 +189,15 @@ public sealed class OrderDetailsAggregator(
             logger.LogInformation("Order card {OrderId} served from Redis cache", orderId);
             return JsonSerializer.Deserialize<OrderCardDto>(bytes, Json);
         }
+        catch (Exception ex) when (ex is RedisConnectionException or RedisTimeoutException)
+        {
+            // Graceful degradation: Redis недоступний → збираємо картку через gRPC, запит не провалюється.
+            logger.LogWarning(ex, "Redis unavailable, falling back to gRPC services for {CacheKey}", CacheKey(orderId));
+            return null;
+        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            logger.LogWarning("Redis unavailable for order card {OrderId}: {Error}", orderId, ex.Message);
+            logger.LogWarning(ex, "Redis error for order card {OrderId}, falling back to gRPC services", orderId);
             return null;
         }
     }
@@ -199,9 +209,13 @@ public sealed class OrderDetailsAggregator(
             await cache.SetAsync(CacheKey(orderId), JsonSerializer.SerializeToUtf8Bytes(card, Json),
                 new DistributedCacheEntryOptions { AbsoluteExpirationRelativeToNow = CacheTtl }, ct);
         }
+        catch (Exception ex) when (ex is RedisConnectionException or RedisTimeoutException)
+        {
+            logger.LogWarning(ex, "Redis unavailable, value for {CacheKey} not cached", CacheKey(orderId));
+        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            logger.LogWarning("Failed to cache order card {OrderId}: {Error}", orderId, ex.Message);
+            logger.LogWarning(ex, "Failed to cache order card {OrderId}", orderId);
         }
     }
 }

@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using Microsoft.AspNetCore.Mvc;
+using Orders.Api.Metrics;
 using Orders.Bll.Dto;
 using Orders.Bll.Services;
 
@@ -8,7 +10,7 @@ namespace Orders.Api.Controllers;
 [ApiController]
 [Route("api/orders")]
 [Produces("application/json")]
-public class OrdersController(IOrderService orders) : ControllerBase
+public class OrdersController(IOrderService orders, OrderMetrics metrics) : ControllerBase
 {
     [HttpGet("{id:long}")]
     [ProducesResponseType<OrderDto>(StatusCodes.Status200OK)]
@@ -29,8 +31,25 @@ public class OrdersController(IOrderService orders) : ControllerBase
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status409Conflict)]
     public async Task<ActionResult<OrderDto>> Create(CreateOrderDto input, CancellationToken ct)
     {
-        var created = await orders.CreateAsync(input, ct);
-        return CreatedAtAction(nameof(GetById), new { id = created.Id }, created);
+        // Тривалість записується для ВСІХ виконань (success/failure); лічильник — лише після успіху.
+        var sw = Stopwatch.StartNew();
+        metrics.OperationStarted();
+        try
+        {
+            var created = await orders.CreateAsync(input, ct);
+            metrics.RecordDuration("create", success: true, sw.Elapsed.TotalMilliseconds);
+            metrics.OrderCreated(created.Status);
+            return CreatedAtAction(nameof(GetById), new { id = created.Id }, created);
+        }
+        catch
+        {
+            metrics.RecordDuration("create", success: false, sw.Elapsed.TotalMilliseconds);
+            throw;
+        }
+        finally
+        {
+            metrics.OperationFinished();
+        }
     }
 
     /// <summary>Транзакційна бізнес-операція: статус + списання залишку.</summary>
@@ -40,8 +59,24 @@ public class OrdersController(IOrderService orders) : ControllerBase
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status409Conflict)]
     public async Task<IActionResult> Confirm(long id, CancellationToken ct)
     {
-        await orders.ConfirmOrderAsync(id, ct);
-        return NoContent();
+        var sw = Stopwatch.StartNew();
+        metrics.OperationStarted();
+        try
+        {
+            await orders.ConfirmOrderAsync(id, ct);
+            metrics.RecordDuration("confirm", success: true, sw.Elapsed.TotalMilliseconds);
+            metrics.OrderConfirmed();
+            return NoContent();
+        }
+        catch
+        {
+            metrics.RecordDuration("confirm", success: false, sw.Elapsed.TotalMilliseconds);
+            throw;
+        }
+        finally
+        {
+            metrics.OperationFinished();
+        }
     }
 
     [HttpPut("{id:long}/status")]

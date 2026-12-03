@@ -293,3 +293,62 @@ REST і gRPC обслуговуються одним Kestrel-endpoint у реж�
 `GET /api/order-cards/{orderId}` для коміту гілки `lab-05` (HTTP/JSON) і `lab-06` (gRPC/HTTP2) — медіану й p95.
 gRPC виграє за рахунок бінарної серіалізації Protobuf і мультиплексування паралельних викликів в одному HTTP/2-з'єднанні
 (замість окремого з'єднання на кожен паралельний HTTP/1.1-запит); batch-метод `GetProductsByIds` замінює N викликів Каталогу одним.
+
+## Лаб. 07 — Resilience (Polly), бізнес-метрики, Health Checks
+
+### Resilience
+* **Standard Resilience Handler** підключено ОДИН раз у `Platform.ServiceDefaults/Extensions.cs` через `ConfigureHttpClientDefaults` (jitter, exponential backoff, `Retry.DisableForUnsafeHttpMethods()`). Діє для всіх HttpClient і gRPC-клієнтів (спільна фабрика).
+* У `Platform.Aggregator/Program.cs` кожен gRPC-клієнт спершу викликає `RemoveAllResilienceHandlers()`, потім `AddStandardResilienceHandler().Configure(...)` з власними параметрами — обробники не нашаровуються.
+* **gRPC retry за статусами**: `ConfigureChannel(... ServiceConfig { MethodConfig { RetryPolicy } })` — `Unavailable`, `ResourceExhausted`; HTTP-обробник цих статусів не бачить (вони в трейлерах з HTTP 200).
+* Переходи circuit breaker логуються: `OnOpened` — Error, `OnHalfOpened` — Warning, `OnClosed` — Information; кожен `OnRetry` — Warning.
+* Метрики Polly: `AddMeter("Polly")` → `resilience.polly.strategy.events` (фільтр `event.name` = `OnRetry` / `OnCircuitOpened`), `resilience.polly.pipeline.duration`.
+
+#### Обґрунтування параметрів клієнтів Aggregator
+
+| Клієнт | Критичність | HTTP retry | Delay | Attempt / Total timeout | FailureRatio | MinThroughput | Sampling / Break | gRPC MaxAttempts | Дедлайн виклику | Чому |
+|---|---|---|---|---|---|---|---|---|---|---|
+| catalog-api | критичний | 5 | 200 мс exp + jitter | 2 с / 12 с | 0.3 | 10 | 30 с / 15 с | 4 | 10 с | без товарів картку не зібрати → більше повторів, чутливіший breaker |
+| orders-api | критичний | 3 | 300 мс exp + jitter | 2 с / 10 с | 0.3 | 10 | 30 с / 15 с | 4 | 10 с | без замовлення відповіді немає; читання ідемпотентне |
+| reviews-api | некритичний | 1 | 200 мс exp + jitter | 1.5 с / 4 с | 0.7 | 10 | 30 с / 10 с | 2 | 4 с | Aggregator повертає часткову відповідь (`isPartial`, `warnings`) — швидко здаємося |
+| *-health | — | 0 (handlers removed) | — | дедлайн 2 с | — | — | — | — | 2 с | health check має показувати реальний стан, без повторів |
+
+Узгодженість: `SamplingDuration (30 с) ≥ 2 × AttemptTimeout`; `TotalRequestTimeout ≈ AttemptTimeout × спроби + затримки`; `MinimumThroughput = 10` — навчальний стенд з малим трафіком. gRPC завжди POST, але всі три методи — ідемпотентні читання, тому повтори безпечні; для звичайних HttpClient повтори небезпечних методів вимкнено (`DisableForUnsafeHttpMethods`).
+
+### Graceful degradation Redis
+`Catalog.Bll/Caching/TwoLevelCache.cs` і `Platform.Aggregator/OrderDetailsAggregator.cs`: `catch (RedisConnectionException or RedisTimeoutException)` → Warning «Redis unavailable, falling back to database», запит виконується з БД / через gRPC, запис у кеш пропускається.
+
+### Бізнес-метрики (Meter через `IMeterFactory`, Singleton)
+
+| Meter | Інструмент | Тип | Теги (значення) |
+|---|---|---|---|
+| `Orders.Api` (`Orders.Api/Metrics/OrderMetrics.cs`) | `orders.created`, `orders.confirmed` | Counter | `order.status` (New, Confirmed) |
+| | `orders.operation.duration` (ms) | Histogram | `operation` (create, confirm), `status` (success, failure) |
+| | `orders.operations.active` | ObservableGauge | — |
+| `Catalog.Api` (`Catalog.Api/Metrics/CatalogMetrics.cs`) | `products.created`, `products.updated` | Counter | `result`; `operation` (update, change_price, add_stock, remove_stock, delete) |
+| | `catalog.operation.duration` (ms) | Histogram | `operation`, `status` |
+| | `catalog.cache.l1.entries` | ObservableGauge | — |
+| `Reviews.WebApi` (`Reviews.WebApi/Metrics/ReviewMetrics.cs`) | `reviews.created` | Counter | `review.rating` (1–5) |
+| | `reviews.operation.duration` (ms), `reviews.operations.active` | Histogram, Gauge | `operation`, `status` |
+
+Тривалість пишеться і для невдалих операцій. Ідентифікатори (orderId, userId) у теги не потрапляють — низька кардинальність. Нормальні діапазони: `orders.operation.duration` p95 < 300 мс; частка `status=failure` < 1 %; `OnCircuitOpened` = 0 у штатному режимі.
+
+### Health checks
+
+| Сервіс | Перевірка | Статус збою | Теги |
+|---|---|---|---|
+| orders-api | `orders-db` — `AddSqlServer` (`SELECT 1`, timeout 5 с) | Unhealthy | database, sql, ready |
+| catalog-api | `catalog-db` — `AddSqlServer` (`SELECT 1`, 5 с); `redis-cache` — `AddRedis` (PING, 3 с) | Unhealthy / **Degraded** | ready |
+| reviews-api | `reviews-db` — `AddMongoDb` (ping через `IMongoClient`, 5 с) | Unhealthy | database, mongodb, ready |
+| aggregator | `orders-api`, `catalog-api`, `reviews-api` — `GrpcDependencyHealthCheck` (grpc.health.v1, дедлайн 2 с); `redis-cache` | Unhealthy / reviews і Redis — Degraded | grpc, downstream, ready |
+| усі | `self` | — | live |
+
+* gRPC-сервіси: `AddGrpcHealthChecks()` + `MapGrpcHealthChecksService()`.
+* Endpoints (`MapDefaultEndpoints`, у всіх середовищах): `/health/live` (лише `live`, без залежностей), `/health/ready` (тег `ready`, JSON з деталями кожної перевірки), `/health/startup`, `/health`, `/alive`.
+* AppHost: `WithHttpHealthCheck("/health/ready")` для сервісів і Aggregator → Dashboard показує Healthy/Degraded/Unhealthy, `WaitFor` чекає здорову залежність. Вбудовані health checks Aspire Redis вимкнено (`DisableHealthChecks`) — замість них явний `AddRedis` з Degraded.
+
+### Перевірка
+1. Зупинити `reviews-api` у Dashboard на 5–10 с → `GET /api/order-cards/1` швидко повертає `isPartial: true`; у логах `Retry … for reviews-api`, у Metrics `resilience.polly.strategy.events{event.name=OnRetry}`.
+2. Серія збоїв → `Circuit for reviews-api opened` (Error), `OnCircuitOpened`; після BreakDuration — `half-opened` → `closed`.
+3. Зупинити Redis → `/health/ready` catalog-api: `"status": "Degraded"`, сервіс відповідає з БД.
+4. Зупинити SQL Server → `/health/live` = 200, `/health/ready` = 503.
+5. Створити кілька замовлень → `orders.created` (фільтр `order.status`), розподіл `orders.operation.duration`.
