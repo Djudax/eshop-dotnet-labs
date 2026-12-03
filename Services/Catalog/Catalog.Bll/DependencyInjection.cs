@@ -17,6 +17,10 @@ public static class DependencyInjection
             sql => sql.EnableRetryOnFailure(3)));
         services.AddScoped<IUnitOfWork, UnitOfWork>();
 
+        // L1 (AddMemoryCache зі SizeLimit) і L2 (AddRedisDistributedCache) реєструються в Program.cs Catalog.Api.
+        services.AddSingleton<Caching.CacheMetrics>();
+        services.AddSingleton<Caching.ITwoLevelCache, Caching.TwoLevelCache>();   // L2 (IDistributedCache/Redis) — у Catalog.Api
+
         services.AddScoped<IProductService, ProductService>();
         services.AddScoped<ICategoryService, CategoryService>();
 

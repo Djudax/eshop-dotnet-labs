@@ -22,6 +22,9 @@ builder.Services.AddReverseProxy()
 
 var app = builder.Build();
 
+// CorrelationId ПЕРЕД MapReverseProxy: Gateway — перша точка входу, тут id генерується (або береться з запиту),
+// кладеться в LogContext і відповідь, а трансформація нижче прокидає його в downstream-сервіс.
+app.UseMiddleware<CorrelationIdMiddleware>();
 app.MapDefaultEndpoints();
 app.MapGet("/", () => Results.Ok(new { service = "api-gateway", routes = new[] { "/orders", "/catalog", "/reviews", "/aggregator" } }));
 

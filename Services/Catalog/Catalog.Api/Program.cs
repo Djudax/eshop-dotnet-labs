@@ -13,6 +13,23 @@ var connectionString = builder.Configuration.GetConnectionString("CatalogDb")
 
 builder.Services.AddCatalogBll(connectionString, builder.Configuration["AutoMapper:LicenseKey"]);
 
+// L1-кеш: IMemoryCache з обмеженням розміру (у «одиницях» Size записів; кожен запис має Size = 1)
+// і витісненням 20% найстаріших/низькопріоритетних записів при переповненні.
+builder.Services.AddMemoryCache(o =>
+{
+    o.SizeLimit = 10_000;
+    o.CompactionPercentage = 0.2;
+});
+
+// L2-кеш: IDistributedCache поверх Redis через Aspire-інтеграцію (ConnectionStrings__redis від AppHost).
+builder.AddRedisDistributedCache("redis");   // префікси ключів: catalog:* / aggregator:*
+
+// gRPC (HTTP/2) для міжсервісних викликів; interceptor логування — з ServiceDefaults.
+builder.Services.AddPlatformGrpc(builder.Environment.IsDevelopment());
+
+// Прогрівання кешу довідників (категорії, популярні товари) на старті й періодично.
+builder.Services.AddHostedService<Catalog.Bll.Caching.CacheWarmupService>();
+
 builder.Services.AddControllers();
 builder.Services.AddProblemDetails(o => o.CustomizeProblemDetails = ctx =>
 {
@@ -30,6 +47,7 @@ var seed = !app.Environment.IsProduction() && app.Configuration.GetValue("Seedin
 if (app.Configuration.GetValue("Database:MigrateOnStartup", true))
     await DbInitializer.MigrateAndSeedAsync(app.Services, seed);
 
+app.UseMiddleware<CorrelationIdMiddleware>();   // X-Correlation-ID: з запиту або новий → LogContext + відповідь
 app.MapDefaultEndpoints();            // CorrelationId + request logging (RequestPath, UserId) + /health, /alive
 app.UseExceptionHandler();
 app.UseStatusCodePages();
@@ -41,6 +59,7 @@ if (app.Environment.IsDevelopment())
 }
 
 app.MapControllers();
+app.MapGrpcService<Catalog.Api.Grpc.CatalogGrpcService>();
 app.Run();
 
 public partial class Program;
