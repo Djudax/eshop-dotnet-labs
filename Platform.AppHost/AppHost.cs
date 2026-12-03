@@ -14,4 +14,11 @@ builder.AddProject<Projects.Orders_Api>("orders-api")
     .WithReference(ordersDb)
     .WaitFor(ordersDb);
 
+// Каталог (EF Core): міграції та сідінг застосовуються самим сервісом після старту.
+var catalogDb = sql.AddDatabase("CatalogDb");
+
+builder.AddProject<Projects.Catalog_Api>("catalog-api")
+    .WithReference(catalogDb)
+    .WaitFor(catalogDb);
+
 builder.Build().Run();
